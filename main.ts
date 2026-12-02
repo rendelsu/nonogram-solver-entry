@@ -48,7 +48,8 @@ function lineBackward(values, clue) {
   const n = values.length;
   const auto = getAuto(clue);
   const S = auto.S;
-  const g = new Uint8Array((n + 1) * S);
+  const g = gBuf.subarray(0, (n + 1) * S);
+  g.fill(0);
   for (let s = 0; s < S; s++) g[n * S + s] = auto.accept[s];
   for (let i = n - 1; i >= 0; i--) {
     const v = values[i];
@@ -73,7 +74,51 @@ function lineBackward(values, clue) {
 const fBuf = new Uint8Array(32768);
 const gBuf = new Uint8Array(32768);
 
+const analyzeCache = new Map();
+const countCache = new Map();
+const clueIds = new WeakMap();
+let nextClueId = 1;
+
+function clueIdOf(clue) {
+  let id = clueIds.get(clue);
+  if (id === undefined) {
+    id = nextClueId++;
+    clueIds.set(clue, id);
+  }
+  return id;
+}
+
+function lineHash(values, clue) {
+  let h = 2166136261 ^ clueIdOf(clue);
+  for (let i = 0; i < values.length; i++) {
+    h ^= values[i] + 1;
+    h = Math.imul(h, 16777619);
+  }
+  return clueIdOf(clue) * 4294967296 + (h >>> 0);
+}
+
+function valsEqual(a, b) {
+  if (a.length !== b.length) return false;
+  for (let i = 0; i < a.length; i++) if (a[i] !== b[i]) return false;
+  return true;
+}
+
+function cacheLookup(map, key, values) {
+  const entry = map.get(key);
+  if (entry && valsEqual(entry.vals, values)) return entry;
+  return null;
+}
+
 function lineAnalyze(values, clue) {
+  const key = lineHash(values, clue);
+  const hit = cacheLookup(analyzeCache, key, values);
+  if (hit) return hit.value;
+  const forced = lineAnalyzeRaw(values, clue);
+  if (analyzeCache.size < 300000) analyzeCache.set(key, { vals: values.slice(), value: forced });
+  return forced;
+}
+
+function lineAnalyzeRaw(values, clue) {
   const n = values.length;
   const auto = getAuto(clue);
   const S = auto.S;
@@ -145,11 +190,24 @@ function lineAnalyze(values, clue) {
 }
 
 function lineCount(values, clue, cap) {
+  const key = cap * 281474976710656 + lineHash(values, clue);
+  const hit = cacheLookup(countCache, key, values);
+  if (hit) return hit.value;
+  const total = lineCountRaw(values, clue, cap);
+  if (countCache.size < 300000) countCache.set(key, { vals: values.slice(), value: total });
+  return total;
+}
+
+const countBufA = new Float64Array(1024);
+const countBufB = new Float64Array(1024);
+
+function lineCountRaw(values, clue, cap) {
   const n = values.length;
   const auto = getAuto(clue);
   const S = auto.S;
-  let cur = new Float64Array(S);
-  let nxt = new Float64Array(S);
+  let cur = countBufA.subarray(0, S);
+  let nxt = countBufB.subarray(0, S);
+  cur.fill(0);
   cur[auto.start] = 1;
   for (let i = 0; i < n; i++) {
     nxt.fill(0);
@@ -227,15 +285,17 @@ function parsePuzzle(text) {
   return { width, height, rows, cols };
 }
 
+const valsBuf = new Int8Array(512);
+
 function lineValues(p, grid, line) {
   if (line < p.height) {
     const r = line;
-    const vals = new Int8Array(p.width);
+    const vals = valsBuf.subarray(0, p.width);
     for (let c = 0; c < p.width; c++) vals[c] = grid[r * p.width + c];
     return vals;
   }
   const c = line - p.height;
-  const vals = new Int8Array(p.height);
+  const vals = valsBuf.subarray(0, p.height);
   for (let r = 0; r < p.height; r++) vals[r] = grid[r * p.width + c];
   return vals;
 }
@@ -259,9 +319,10 @@ function propagate(p, grid, initial, budget) {
   while (head < queue.length) {
     const line = queue[head++];
     inq[line] = 0;
-    if (budget.lines-- <= 0) return 'budget';
     const vals = lineValues(p, grid, line);
-    const forced = lineAnalyze(vals, lineClue(p, line));
+    const clue = lineClue(p, line);
+    if (!cacheLookup(analyzeCache, lineHash(vals, clue), vals) && budget.lines-- <= 0) return 'budget';
+    const forced = lineAnalyze(vals, clue);
     if (!forced) return 'contradiction';
     if (line < p.height) {
       const r = line;
@@ -311,32 +372,40 @@ function unknownCounts(p, grid) {
   return { rowU, colU };
 }
 
-function probe(p, grid, budget) {
+function probe(p, grid, budget, deep) {
   for (let round = 0; round < 10; round++) {
-    const { rowU, colU } = unknownCounts(p, grid);
-    const cand = [];
-    for (let r = 0; r < p.height; r++) {
-      for (let c = 0; c < p.width; c++) {
-        const idx = r * p.width + c;
-        if (grid[idx] === UNKNOWN) cand.push(idx);
+    const lineInfo = [];
+    for (let line = 0; line < p.height + p.width; line++) {
+      const vals = lineValues(p, grid, line);
+      let unk = 0;
+      for (const v of vals) if (v === UNKNOWN) unk++;
+      if (!unk) continue;
+      const next = firstBlockStarts(vals, lineClue(p, line));
+      const startsLen = next ? next.starts.length : Infinity;
+      lineInfo.push({ line, startsLen });
+    }
+    if (!lineInfo.length) return 'solved';
+    lineInfo.sort((a, b) => (a.startsLen - b.startsLen) || (a.line - b.line));
+    const candSet = new Set();
+    for (const info of lineInfo.slice(0, 16)) {
+      const line = info.line;
+      if (line < p.height) {
+        for (let c = 0; c < p.width; c++) {
+          const idx = line * p.width + c;
+          if (grid[idx] === UNKNOWN) candSet.add(idx);
+        }
+      } else {
+        const c = line - p.height;
+        for (let r = 0; r < p.height; r++) {
+          const idx = r * p.width + c;
+          if (grid[idx] === UNKNOWN) candSet.add(idx);
+        }
       }
     }
+    const cand = [...candSet];
     if (!cand.length) return 'solved';
-    cand.sort((a, b) => {
-      const ar = Math.floor(a / p.width);
-      const ac = a % p.width;
-      const br = Math.floor(b / p.width);
-      const bc = b % p.width;
-      const am = Math.min(rowU[ar], colU[ac]);
-      const bm = Math.min(rowU[br], colU[bc]);
-      if (am !== bm) return am - bm;
-      const as = rowU[ar] + colU[ac];
-      const bs = rowU[br] + colU[bc];
-      if (as !== bs) return as - bs;
-      return a - b;
-    });
     let progress = false;
-    const limit = Math.min(cand.length, 220);
+    const limit = Math.min(cand.length, 300);
     for (let ci = 0; ci < limit; ci++) {
       const idx = cand[ci];
       if (grid[idx] !== UNKNOWN) continue;
@@ -346,7 +415,8 @@ function probe(p, grid, budget) {
       for (const val of [FILLED, EMPTY]) {
         const trial = grid.slice();
         trial[idx] = val;
-        const st = propagate(p, trial, [r, p.height + c], budget);
+        let st = propagate(p, trial, [r, p.height + c], budget);
+        if (deep && st === 'stuck') st = blockProbe(p, trial, budget);
         if (st === 'solved') {
           grid.set(trial);
           return 'solved';
@@ -389,15 +459,159 @@ function probe(p, grid, budget) {
   return 'stuck';
 }
 
+function applyLine(p, grid, line, comp) {
+  const affected = new Set([line]);
+  if (line < p.height) {
+    const r = line;
+    for (let c = 0; c < p.width; c++) {
+      const idx = r * p.width + c;
+      if (grid[idx] === UNKNOWN) {
+        grid[idx] = comp[c];
+        affected.add(p.height + c);
+      }
+    }
+  } else {
+    const c = line - p.height;
+    for (let r = 0; r < p.height; r++) {
+      const idx = r * p.width + c;
+      if (grid[idx] === UNKNOWN) {
+        grid[idx] = comp[r];
+        affected.add(r);
+      }
+    }
+  }
+  return affected;
+}
+
+function lineProbe(p, grid, budget) {
+  for (let round = 0; round < 10; round++) {
+    const lines = [];
+    for (let line = 0; line < p.height + p.width; line++) {
+      const vals = lineValues(p, grid, line);
+      let unk = 0;
+      for (const v of vals) if (v === UNKNOWN) unk++;
+      if (!unk) continue;
+      const count = lineCount(vals, lineClue(p, line), 24);
+      if (count >= 2 && count <= 24) lines.push({ line, count });
+    }
+    if (!lines.length) return 'stuck';
+    lines.sort((a, b) => (a.count - b.count) || (a.line - b.line));
+    let progress = false;
+    for (const cand of lines.slice(0, 48)) {
+      const line = cand.line;
+      const vals = lineValues(p, grid, line);
+      const comps = lineCompletions(vals, lineClue(p, line), 24);
+      const survivors = [];
+      for (const comp of comps) {
+        const child = grid.slice();
+        const affected = applyLine(p, child, line, comp);
+        const st = propagate(p, child, [...affected], budget);
+        if (st === 'solved') {
+          grid.set(child);
+          return 'solved';
+        }
+        if (st === 'budget') return 'budget';
+        if (st === 'stuck') survivors.push(child);
+      }
+      if (!survivors.length) return 'contradiction';
+      const affected = new Set();
+      let common = 0;
+      for (let i = 0; i < grid.length; i++) {
+        if (grid[i] !== UNKNOWN) continue;
+        const v = survivors[0][i];
+        if (v === UNKNOWN) continue;
+        let same = true;
+        for (let s = 1; s < survivors.length; s++) {
+          if (survivors[s][i] !== v) { same = false; break; }
+        }
+        if (same) {
+          grid[i] = v;
+          common++;
+          affected.add(Math.floor(i / p.width));
+          affected.add(p.height + (i % p.width));
+        }
+      }
+      if (common) {
+        const st = propagate(p, grid, [...affected], budget);
+        if (st !== 'stuck') return st;
+        progress = true;
+        break;
+      }
+    }
+    if (!progress) return 'stuck';
+  }
+  return 'stuck';
+}
+
+function blockProbe(p, grid, budget, maxStarts, maxLines, maxRounds) {
+  const startsCap = maxStarts ?? 8;
+  const linesCap = maxLines ?? 24;
+  const roundsCap = maxRounds ?? 10;
+  for (let round = 0; round < roundsCap; round++) {
+    const lines = [];
+    for (let line = 0; line < p.height + p.width; line++) {
+      const vals = lineValues(p, grid, line);
+      let unk = 0;
+      for (const v of vals) if (v === UNKNOWN) unk++;
+      if (!unk) continue;
+      const next = firstBlockStarts(vals, lineClue(p, line));
+      if (next && next.starts.length >= 2 && next.starts.length <= startsCap) lines.push({ line, next });
+    }
+    if (!lines.length) return 'stuck';
+    lines.sort((a, b) => (a.next.starts.length - b.next.starts.length) || (a.line - b.line));
+    let progress = false;
+    for (const cand of lines.slice(0, linesCap)) {
+      const clue = lineClue(p, cand.line);
+      const survivors = [];
+      for (const s of cand.next.starts) {
+        const child = grid.slice();
+        const affected = applyBlockStart(p, child, cand.line, s, clue[cand.next.block]);
+        const st = propagate(p, child, [...affected], budget);
+        if (st === 'solved') {
+          grid.set(child);
+          return 'solved';
+        }
+        if (st === 'budget') return 'budget';
+        if (st === 'stuck') survivors.push(child);
+      }
+      if (!survivors.length) return 'contradiction';
+      const affected = new Set();
+      let common = 0;
+      for (let i = 0; i < grid.length; i++) {
+        if (grid[i] !== UNKNOWN) continue;
+        const v = survivors[0][i];
+        if (v === UNKNOWN) continue;
+        let same = true;
+        for (let s = 1; s < survivors.length; s++) {
+          if (survivors[s][i] !== v) { same = false; break; }
+        }
+        if (same) {
+          grid[i] = v;
+          common++;
+          affected.add(Math.floor(i / p.width));
+          affected.add(p.height + (i % p.width));
+        }
+      }
+      if (common) {
+        const st = propagate(p, grid, [...affected], budget);
+        if (st !== 'stuck') return st;
+        progress = true;
+        break;
+      }
+    }
+    if (!progress) return 'stuck';
+  }
+  return 'stuck';
+}
+
 function chooseLine(p, grid, budget, rng) {
-  const cap = 32;
+  const cap = 64;
   const cands = [];
   for (let line = 0; line < p.height + p.width; line++) {
     const vals = lineValues(p, grid, line);
     let unk = 0;
     for (const v of vals) if (v === UNKNOWN) unk++;
     if (!unk) continue;
-    if (budget.lines-- <= 0) break;
     const count = lineCount(vals, lineClue(p, line), cap);
     if (count >= 2) cands.push({ line, count, unk });
   }
@@ -407,70 +621,257 @@ function chooseLine(p, grid, budget, rng) {
   return { line: pick.line, count: pick.count };
 }
 
-function dfs(p, grid, budget, depth, rng) {
-  if (budget.nodes-- <= 0 || depth > 240) return null;
-  const chosen = chooseLine(p, grid, budget, rng);
-  if (chosen.line < 0) return null;
-  const line = chosen.line;
-  const vals = lineValues(p, grid, line);
-  if (chosen.count <= 32) {
-    const completions = lineCompletions(vals, lineClue(p, line), chosen.count);
-    for (const comp of completions) {
-      const child = grid.slice();
-      const affected = new Set([line]);
-      if (line < p.height) {
-        const r = line;
-        for (let c = 0; c < p.width; c++) {
-          const idx = r * p.width + c;
-          if (child[idx] === UNKNOWN) {
-            child[idx] = comp[c];
-            affected.add(p.height + c);
-          }
-        }
-      } else {
-        const c = line - p.height;
-        for (let r = 0; r < p.height; r++) {
-          const idx = r * p.width + c;
-          if (child[idx] === UNKNOWN) {
-            child[idx] = comp[r];
-            affected.add(r);
-          }
-        }
+const startsCache = new Map();
+
+function firstBlockStarts(values, clue) {
+  const key = lineHash(values, clue);
+  const hit = cacheLookup(startsCache, key, values);
+  if (hit) return hit.value;
+  const n = values.length;
+  const back = lineBackward(values, clue);
+  const auto = back.auto;
+  const g = back.g;
+  const S = auto.S;
+  const m = clue.length;
+  let result = null;
+  let state = auto.start;
+  let i = 0;
+  while (i < n && values[i] !== UNKNOWN) {
+    state = values[i] === FILLED ? auto.transF[state] : auto.transE[state];
+    if (state < 0) break;
+    i++;
+  }
+  if (state >= 0 && state < m) {
+    const len = clue[state];
+    let afterBlock = state;
+    for (let k = 0; k < len; k++) afterBlock = auto.transF[afterBlock];
+    const starts = [];
+    for (let s = i; s + len <= n; s++) {
+      let ok = true;
+      for (let j = i; j < s; j++) if (values[j] === FILLED) { ok = false; break; }
+      if (!ok) break;
+      for (let j = s; j < s + len; j++) if (values[j] === EMPTY) { ok = false; break; }
+      if (!ok) continue;
+      if (g[(s + len) * S + afterBlock]) starts.push(s);
+    }
+    result = { block: state, starts };
+  }
+  if (startsCache.size < 300000) startsCache.set(key, { vals: values.slice(), value: result });
+  return result;
+}
+
+function applyBlockStart(p, grid, line, s, len) {
+  const affected = new Set([line]);
+  const isRow = line < p.height;
+  const lineLen = isRow ? p.width : p.height;
+  for (let i = 0; i < lineLen; i++) {
+    let v = UNKNOWN;
+    if (i < s) v = EMPTY;
+    else if (i < s + len) v = FILLED;
+    else if (i === s + len) v = EMPTY;
+    if (v === UNKNOWN) continue;
+    const r = isRow ? line : i;
+    const c = isRow ? i : line - p.height;
+    const idx = r * p.width + c;
+    if (grid[idx] === UNKNOWN) {
+      grid[idx] = v;
+      affected.add(isRow ? p.height + c : r);
+    }
+  }
+  return affected;
+}
+
+function probeLineCells(p, grid, line, budget) {
+  const isRow = line < p.height;
+  const lineLen = isRow ? p.width : p.height;
+  for (let i = 0; i < lineLen; i++) {
+    const r = isRow ? line : i;
+    const c = isRow ? i : line - p.height;
+    const idx = r * p.width + c;
+    if (grid[idx] !== UNKNOWN) continue;
+    const trials = [];
+    for (const val of [FILLED, EMPTY]) {
+      const trial = grid.slice();
+      trial[idx] = val;
+      const st = propagate(p, trial, [r, p.height + c], budget);
+      if (st === 'solved') {
+        grid.set(trial);
+        return 'solved';
       }
+      if (st === 'budget') return 'budget';
+      trials.push({ st, trial });
+    }
+    const bad0 = trials[0].st === 'contradiction';
+    const bad1 = trials[1].st === 'contradiction';
+    if (bad0 && bad1) return 'contradiction';
+    if (bad0 !== bad1) {
+      grid[idx] = bad0 ? EMPTY : FILLED;
+      const st = propagate(p, grid, [r, p.height + c], budget);
+      if (st !== 'stuck') return st;
+      return 'progress';
+    }
+    const affected = new Set();
+    let common = 0;
+    for (let j = 0; j < grid.length; j++) {
+      if (grid[j] !== UNKNOWN) continue;
+      const a = trials[0].trial[j];
+      const b = trials[1].trial[j];
+      if (a !== UNKNOWN && a === b) {
+        grid[j] = a;
+        common++;
+        affected.add(Math.floor(j / p.width));
+        affected.add(p.height + (j % p.width));
+      }
+    }
+    if (common) {
+      const st = propagate(p, grid, [...affected], budget);
+      if (st !== 'stuck') return st;
+      return 'progress';
+    }
+  }
+  return 'stuck';
+}
+
+function shuffleNearBest(children, rng) {
+  if (children.length < 2) return;
+  const limit = children[0].unk + 8;
+  let k = 0;
+  while (k < children.length && children[k].unk <= limit) k++;
+  for (let i = k - 1; i > 0; i--) {
+    const j = Math.floor(rng() * (i + 1));
+    const tmp = children[i];
+    children[i] = children[j];
+    children[j] = tmp;
+  }
+}
+
+function dfs(p, grid, budget, depth, rng) {
+  if (budget.nodes-- <= 0 || depth > 400) return null;
+  if (depth < 8) {
+    const bst = blockProbe(p, grid, budget);
+    if (bst === 'solved') return grid;
+    if (bst !== 'stuck') return null;
+  }
+  if (depth < 4) {
+    const pst = probe(p, grid, budget);
+    if (pst === 'solved') return grid;
+    if (pst !== 'stuck') return null;
+  }
+  let bestLine = -1;
+  let bestCount = Infinity;
+  let bestVals = null;
+  const lineCap = 100000;
+  const cands = [];
+  for (let line = 0; line < p.height + p.width; line++) {
+    const vals = lineValues(p, grid, line);
+    let unk = 0;
+    for (const v of vals) if (v === UNKNOWN) unk++;
+    if (!unk) continue;
+    const next = firstBlockStarts(vals, lineClue(p, line));
+    cands.push({ line, count: Infinity, next });
+  }
+  if (!cands.length) return null;
+  const startsLen = (cand) => (cand.next ? cand.next.starts.length : Infinity);
+  let minStarts = Infinity;
+  for (const cand of cands) minStarts = Math.min(minStarts, startsLen(cand));
+  for (const cand of cands) {
+    if (startsLen(cand) <= minStarts + 1) cand.count = lineCount(lineValues(p, grid, cand.line), lineClue(p, cand.line), lineCap);
+  }
+  cands.sort((a, b) => (startsLen(a) - startsLen(b)) || (a.count - b.count));
+  const pick = cands[Math.min(cands.length - 1, Math.floor(rng() * Math.min(2, cands.length)))];
+  bestLine = pick.line;
+  bestCount = pick.count;
+  bestVals = lineValues(p, grid, bestLine).slice();
+  const clue = lineClue(p, bestLine);
+  if (startsLen(pick) <= 16 && (depth < 24 || p.width * p.height < 2100)) {
+    const pst = probeLineCells(p, grid, bestLine, budget);
+    if (pst === 'solved') return grid;
+    if (pst === 'progress') return dfs(p, grid, budget, depth, rng);
+    if (pst !== 'stuck') return null;
+  }
+  if (pick.next && pick.next.starts.length >= 1 && pick.next.starts.length <= 48 && clue.length) {
+    const children = [];
+    for (const s of pick.next.starts) {
+      const child = grid.slice();
+      const affected = applyBlockStart(p, child, bestLine, s, clue[pick.next.block]);
       const st = propagate(p, child, [...affected], budget);
       if (st === 'solved') return child;
       if (st === 'stuck') {
-        const got = dfs(p, child, budget, depth + 1, rng);
-        if (got) return got;
+        let unk = 0;
+        for (let i = 0; i < child.length; i++) if (child[i] === UNKNOWN) unk++;
+        children.push({ child, unk });
       }
+      if (budget.nodes <= 0 || budget.lines <= 0) return null;
+    }
+    children.sort((a, b) => a.unk - b.unk);
+    shuffleNearBest(children, rng);
+    for (const { child } of children) {
+      const got = dfs(p, child, budget, depth + 1, rng);
+      if (got) return got;
       if (budget.nodes <= 0 || budget.lines <= 0) return null;
     }
     return null;
   }
-  const { rowU, colU } = unknownCounts(p, grid);
+  if (bestCount <= 512) {
+    const completions = lineCompletions(bestVals, clue, bestCount);
+    const children = [];
+    for (const comp of completions) {
+      const child = grid.slice();
+      const affected = applyLine(p, child, bestLine, comp);
+      const st = propagate(p, child, [...affected], budget);
+      if (st === 'solved') return child;
+      if (st === 'stuck') {
+        let unk = 0;
+        for (let i = 0; i < child.length; i++) if (child[i] === UNKNOWN) unk++;
+        children.push({ child, unk });
+      }
+      if (budget.nodes <= 0 || budget.lines <= 0) return null;
+    }
+    children.sort((a, b) => a.unk - b.unk);
+    shuffleNearBest(children, rng);
+    for (const { child } of children) {
+      const got = dfs(p, child, budget, depth + 1, rng);
+      if (got) return got;
+      if (budget.nodes <= 0 || budget.lines <= 0) return null;
+    }
+    return null;
+  }
   let bestIdx = -1;
   let bestScore = Infinity;
-  for (let r = 0; r < p.height; r++) {
-    for (let c = 0; c < p.width; c++) {
-      const idx = r * p.width + c;
-      if (grid[idx] !== UNKNOWN) continue;
-      const score = Math.min(rowU[r], colU[c]) * 1000 + rowU[r] + colU[c];
-      if (score < bestScore) {
-        bestScore = score;
-        bestIdx = idx;
-      }
+  let bestOrder = [FILLED, EMPTY];
+  const isRow = bestLine < p.height;
+  const lineLen = bestVals.length;
+  for (let i = 0; i < lineLen; i++) {
+    if (bestVals[i] !== UNKNOWN) continue;
+    const r = isRow ? bestLine : i;
+    const c = isRow ? i : bestLine - p.height;
+    const idx = r * p.width + c;
+    const withF = bestVals.slice();
+    withF[i] = FILLED;
+    const withE = bestVals.slice();
+    withE[i] = EMPTY;
+    const cF = lineCount(withF, clue, 4096);
+    const cE = lineCount(withE, clue, 4096);
+    const crossVals = lineValues(p, grid, isRow ? p.height + c : r);
+    const crossClue = isRow ? p.cols[c] : p.rows[r];
+    const crossIdx = isRow ? r : c;
+    const crossF = crossVals.slice();
+    crossF[crossIdx] = FILLED;
+    const crossE = crossVals.slice();
+    crossE[crossIdx] = EMPTY;
+    const xF = lineCount(crossF, crossClue, 4096);
+    const xE = lineCount(crossE, crossClue, 4096);
+    const score = Math.max(cF * xF, cE * xE);
+    if (score < bestScore) {
+      bestScore = score;
+      bestIdx = idx;
+      bestOrder = cF * xF >= cE * xE ? [FILLED, EMPTY] : [EMPTY, FILLED];
     }
   }
   if (bestIdx < 0) return null;
   const r = Math.floor(bestIdx / p.width);
   const c = bestIdx % p.width;
-  const rowVals = lineValues(p, grid, r);
-  const withF = rowVals.slice();
-  withF[c] = FILLED;
-  const withE = rowVals.slice();
-  withE[c] = EMPTY;
-  const order = lineCount(withF, p.rows[r], 4096) >= lineCount(withE, p.rows[r], 4096) ? [FILLED, EMPTY] : [EMPTY, FILLED];
-  for (const val of order) {
+  for (const val of bestOrder) {
     const child = grid.slice();
     child[bestIdx] = val;
     const st = propagate(p, child, [r, p.height + c], budget);
@@ -484,10 +885,10 @@ function dfs(p, grid, budget, depth, rng) {
   return null;
 }
 
-function solvePuzzle(p, globalBudget) {
+function solvePuzzle(p, globalBudget, onBest) {
   const area = p.width * p.height;
-  const lines = area < 700 ? 250000 : (area < 2100 ? 190000 : 80000);
-  const nodes = area < 700 ? 40000 : (area < 2100 ? 22000 : 7000);
+  const lines = area < 700 ? 250000 : (area < 2100 ? 400000 : 15000);
+  const nodes = area < 700 ? 60000 : (area < 2100 ? 150000 : 2000);
   const budget = { lines: Math.min(lines, globalBudget.lines), nodes };
   let seed = 2166136261;
   for (const cl of p.rows) for (const x of cl) { seed ^= x + 31; seed = Math.imul(seed, 16777619); }
@@ -501,16 +902,33 @@ function solvePuzzle(p, globalBudget) {
   }
   const grid = new Int8Array(area);
   let st = propagate(p, grid, allLines(p), budget);
+  if (onBest) onBest(grid);
   if (st === 'solved') return grid;
-  if (st === 'stuck') {
-    st = probe(p, grid, budget);
+  for (let round = 0; round < 6 && st === 'stuck'; round++) {
+    let unkBefore = 0;
+    for (let i = 0; i < grid.length; i++) if (grid[i] === UNKNOWN) unkBefore++;
+    st = probe(p, grid, budget, false);
     if (st === 'solved') return grid;
+    if (st !== 'stuck') break;
+    st = lineProbe(p, grid, budget);
+    if (st === 'solved') return grid;
+    if (st !== 'stuck') break;
+    st = blockProbe(p, grid, budget);
+    if (onBest) onBest(grid);
+    if (st === 'solved') return grid;
+    let unkAfter = 0;
+    for (let i = 0; i < grid.length; i++) if (grid[i] === UNKNOWN) unkAfter++;
+    if (unkAfter >= unkBefore) break;
   }
   if (st === 'stuck') {
-    for (let restart = 0; restart < 6 && budget.lines > 0; restart++) {
-      const slice = { lines: budget.lines, nodes: Math.max(1500, Math.floor(nodes / 6)) };
+    let sliceNodes = 2000;
+    let usedNodes = 0;
+    while (usedNodes < nodes && budget.lines > 0) {
+      const slice = { lines: budget.lines, nodes: Math.min(sliceNodes, nodes - usedNodes) };
       const got = dfs(p, grid.slice(), slice, 0, rng);
       budget.lines = slice.lines;
+      usedNodes += sliceNodes;
+      sliceNodes *= 2;
       if (got) return got;
     }
   }
@@ -528,13 +946,17 @@ function gridText(p, grid) {
   return rows.join('\n') + '\n';
 }
 
-const globalBudget = { lines: 1000000 };
+const globalBudget = { lines: 3000000 };
 for (const id of readdirSync(I).sort()) {
   const puzzle = parsePuzzle(readFileSync(join(I, id, 'puzzle.txt'), 'utf8'));
-  const grid = solvePuzzle(puzzle, globalBudget);
   const outDir = join(O, id);
   mkdirSync(outDir, { recursive: true, mode: 0o755 });
   const outFile = join(outDir, 'solution.txt');
-  writeFileSync(outFile, gridText(puzzle, grid));
-  chmodSync(outFile, 0o644);
+  const writeBest = (g) => {
+    writeFileSync(outFile, gridText(puzzle, g));
+    chmodSync(outFile, 0o644);
+  };
+  writeBest(new Int8Array(puzzle.width * puzzle.height));
+  const grid = solvePuzzle(puzzle, globalBudget, writeBest);
+  writeBest(grid);
 }
